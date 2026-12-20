@@ -4,7 +4,6 @@ on:
   workflow_dispatch:
 
 permissions:
-  actions: write
   contents: read
 
 concurrency:
@@ -181,49 +180,35 @@ jobs:
           set -euxo pipefail
           DIST_DIR="$KLEAF_WS/out/rock/dist"
           MODULES_TAR="$KLEAF_WS/bazel-bin/common/rock/modules_staging_dir.tar.gz"
-          OUTPUT_DIR="$GITHUB_WORKSPACE/folder${GITHUB_RUN_NUMBER}"
+          OUTPUT_DIR="$GITHUB_WORKSPACE/out"
           mkdir -p "$OUTPUT_DIR"
+          test -s "$DIST_DIR/Image"
           test -s "$DIST_DIR/Image.gz"
           test -s "$DIST_DIR/rock.dtb"
           test -s "$DIST_DIR/mt6789.dtb"
           test -s "$MODULES_TAR"
           tar -C "$DIST_DIR" -czf "$OUTPUT_DIR/rock-vanilla-dist.tar.gz" . \
             -C "$(dirname "$MODULES_TAR")" "$(basename "$MODULES_TAR")"
-          sha256sum "$OUTPUT_DIR/rock-vanilla-dist.tar.gz" > "$OUTPUT_DIR/sha256sums.txt"
+          cp "$MODULES_TAR" "$OUTPUT_DIR/modules_staging_dir.tar.gz"
+          cp "$DIST_DIR/Image" "$OUTPUT_DIR/Image"
+          cp "$DIST_DIR/Image.gz" "$OUTPUT_DIR/Image.gz"
+          cp "$DIST_DIR/rock.dtb" "$OUTPUT_DIR/rock.dtb"
+          cp "$DIST_DIR/mt6789.dtb" "$OUTPUT_DIR/mt6789.dtb"
+          (
+            cd "$OUTPUT_DIR"
+            sha256sum \
+              rock-vanilla-dist.tar.gz \
+              modules_staging_dir.tar.gz \
+              Image \
+              Image.gz \
+              rock.dtb \
+              mt6789.dtb > sha256sums.txt
+          )
 
       - name: Upload vanilla build artifact
         uses: actions/upload-artifact@v4
         with:
-          name: folder${{ github.run_number }}
-          path: folder${{ github.run_number }}/
+          name: rock-vanilla
+          path: out/
           if-no-files-found: error
           retention-days: 30
-          overwrite: true
-
-      - name: Keep only the two newest build artifacts
-        uses: actions/github-script@v7
-        with:
-          script: |
-            const { owner, repo } = context.repo;
-            const artifacts = await github.paginate(
-              github.rest.actions.listArtifactsForRepo,
-              { owner, repo, per_page: 100 }
-            );
-            const builds = artifacts
-              .filter((artifact) => !artifact.expired && /^folder\d+$/.test(artifact.name))
-              .sort((a, b) => {
-                const runA = Number(a.name.slice("folder".length));
-                const runB = Number(b.name.slice("folder".length));
-                return runB - runA;
-              });
-
-            core.info(`Found ${builds.length} vanilla build artifacts.`);
-            core.info(`Keeping: ${builds.slice(0, 2).map((artifact) => artifact.name).join(", ") || "none"}`);
-            for (const artifact of builds.slice(2)) {
-              core.info(`Deleting old artifact ${artifact.name} (${artifact.id}).`);
-              await github.rest.actions.deleteArtifact({
-                owner,
-                repo,
-                artifact_id: artifact.id,
-              });
-            }
