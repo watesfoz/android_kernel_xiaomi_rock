@@ -1,0 +1,229 @@
+name: Rock Kernel Vanilla Build
+
+on:
+  workflow_dispatch:
+
+permissions:
+  actions: write
+  contents: read
+
+concurrency:
+  group: rock-vanilla-build-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build rock 6.12 (vanilla)
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - name: Checkout kernel source
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Prepare runner
+        run: |
+          set -euxo pipefail
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /opt/hostedtoolcache \
+            /usr/local/share/boost /usr/share/swift /usr/local/lib/node_modules \
+            /usr/local/aws-cli
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq bc bison build-essential cpio curl erofs-utils \
+            flex git kmod libelf-dev libssl-dev patch python3 rsync tar unzip zip \
+            zlib1g-dev zstd
+          sudo curl -fsSL https://storage.googleapis.com/git-repo-downloads/repo \
+            -o /usr/local/bin/repo
+          sudo chmod a+rx /usr/local/bin/repo
+          if [ -d /mnt ] && [ "$(df -BG --output=avail /mnt | tail -1 | tr -dc '0-9')" -ge 12 ]; then
+            SWAP_PATH=/mnt/swapfile
+          else
+            SWAP_PATH=/swapfile
+          fi
+          AVAILABLE_GB="$(df -BG --output=avail "$(dirname "$SWAP_PATH")" | tail -1 | tr -dc '0-9')"
+          if [ "$AVAILABLE_GB" -lt 12 ]; then
+            echo "::error::Only ${AVAILABLE_GB}G available before swap setup; need at least 12G"
+            exit 1
+          fi
+          sudo fallocate -l 4G "$SWAP_PATH"
+          sudo chmod 600 "$SWAP_PATH"
+          sudo mkswap -q "$SWAP_PATH"
+          sudo swapon "$SWAP_PATH"
+          echo "KERNEL_SWAP_PATH=$SWAP_PATH" >> "$GITHUB_ENV"
+          df -h / /mnt 2>/dev/null || df -h /
+          free -h
+
+      - name: Restore Bazel cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/bazel-disk
+            ~/.cache/bazel-repo
+          key: kleaf-rock-vanilla-${{ github.sha }}-${{ github.run_id }}
+          restore-keys: |
+            kleaf-rock-vanilla-${{ github.sha }}-
+            kleaf-rock-vanilla-
+
+      - name: Sync Kleaf sources and MediaTek modules
+        run: |
+          set -euxo pipefail
+          KLEAF_WS="${{ runner.temp }}/kernel-kleaf"
+          mkdir -p "$KLEAF_WS/.repo/local_manifests"
+          cd "$KLEAF_WS"
+
+          git config --global user.name "rock-ci"
+          git config --global user.email "rock-ci@users.noreply.github.com"
+          git config --global color.ui false
+          git config --global http.lowSpeedLimit 1000
+          git config --global http.lowSpeedTime 60
+
+          repo init --depth=1 \
+            -u https://android.googlesource.com/kernel/manifest \
+            -b common-android16-6.12
+
+          cat > .repo/local_manifests/rock.xml <<'XML'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <manifest>
+            <remote name="asmodeus" fetch="https://github.com/Asmodeus7999/" />
+            <remove-project name="kernel/common" />
+            <remove-project name="kernel/common-modules/wonder" />
+            <remove-project name="kernel/common-modules/trusty" />
+            <remove-project name="platform/external/virtio-media" />
+            <remove-project name="kernel/common-modules/virtual-device" />
+            <remove-project name="platform/external/ltp" />
+            <remove-project name="platform/bootable/libbootloader" />
+            <remove-project name="platform/bootable/recovery" />
+            <remove-project name="platform/external/arm-trusted-firmware" />
+            <remove-project name="platform/external/avb" />
+            <remove-project name="platform/external/boringssl" />
+            <remove-project name="platform/external/compiler-rt" />
+            <remove-project name="platform/external/dtc" />
+            <remove-project name="platform/system/libufdt" />
+            <remove-project name="platform/external/open-dice" />
+            <remove-project name="platform/external/elfutils" />
+            <remove-project name="platform/external/googletest" />
+            <remove-project name="platform/external/rust/android-crates-io" />
+            <remove-project name="platform/external/rust/crates/smoltcp" />
+            <remove-project name="platform/external/rust/crates/zune-inflate" />
+            <remove-project name="platform/prebuilts/fuchsia_sdk" />
+            <remove-project name="platform/system/core" />
+            <project path="vendor/mediatek/kernel_modules"
+                     name="MTK_kernel_modules"
+                     remote="asmodeus"
+                     revision="6.12" />
+          </manifest>
+          XML
+
+          for attempt in 1 2 3 4; do
+            if repo sync --verbose -c --no-tags --no-clone-bundle --optimized-fetch --prune \
+              --fail-fast --jobs-network=8 --jobs-checkout="$(nproc)"; then
+              break
+            fi
+            if [ "$attempt" -eq 4 ]; then
+              echo "::error::repo sync failed after 4 attempts"
+              exit 1
+            fi
+            sleep "$((attempt * 15))"
+          done
+
+          rm -rf "$KLEAF_WS/common"
+          cp -a "${{ github.workspace }}" "$KLEAF_WS/common"
+          echo "KLEAF_WS=$KLEAF_WS" >> "$GITHUB_ENV"
+
+      - name: Build vanilla kernel
+        run: |
+          set -euxo pipefail
+          mkdir -p "$HOME/.cache/bazel-disk" "$HOME/.cache/bazel-repo"
+          cd "$KLEAF_WS"
+          tools/bazel run \
+            --announce_rc \
+            --subcommands \
+            --verbose_failures \
+            --sandbox_debug \
+            --show_progress_rate_limit=1 \
+            --disk_cache="$HOME/.cache/bazel-disk" \
+            --repository_cache="$HOME/.cache/bazel-repo" \
+            --config=local \
+            --lto=thin \
+            --allow_undeclared_modules \
+            //common:rock_dist
+
+      - name: Remove build swap
+        if: always()
+        run: |
+          set -euxo pipefail
+          if [[ -n "${KERNEL_SWAP_PATH:-}" && -f "$KERNEL_SWAP_PATH" ]]; then
+            sudo swapoff "$KERNEL_SWAP_PATH" || true
+            sudo rm -f "$KERNEL_SWAP_PATH"
+          fi
+
+      - name: Prune Bazel cache
+        if: always()
+        run: |
+          set -euxo pipefail
+          CACHE_DIR="$HOME/.cache/bazel-disk"
+          MAX_KB=$((3500 * 1024))
+          if [ -d "$CACHE_DIR" ]; then
+            CUR_KB="$(du -sk "$CACHE_DIR" | awk '{print $1}')"
+            if [ "$CUR_KB" -gt "$MAX_KB" ]; then
+              while read -r _ KB FILE; do
+                rm -f -- "$FILE"
+                CUR_KB=$((CUR_KB - KB))
+                [ "$CUR_KB" -le "$MAX_KB" ] && break
+              done < <(find "$CACHE_DIR" -type f -printf '%A@ %k %p\n' | sort -n)
+            fi
+          fi
+
+      - name: Package and verify build outputs
+        run: |
+          set -euxo pipefail
+          DIST_DIR="$KLEAF_WS/out/rock/dist"
+          MODULES_TAR="$KLEAF_WS/bazel-bin/common/rock/modules_staging_dir.tar.gz"
+          OUTPUT_DIR="$GITHUB_WORKSPACE/folder${GITHUB_RUN_NUMBER}"
+          mkdir -p "$OUTPUT_DIR"
+          test -s "$DIST_DIR/Image.gz"
+          test -s "$DIST_DIR/rock.dtb"
+          test -s "$DIST_DIR/mt6789.dtb"
+          test -s "$MODULES_TAR"
+          tar -C "$DIST_DIR" -czf "$OUTPUT_DIR/rock-vanilla-dist.tar.gz" . \
+            -C "$(dirname "$MODULES_TAR")" "$(basename "$MODULES_TAR")"
+          sha256sum "$OUTPUT_DIR/rock-vanilla-dist.tar.gz" > "$OUTPUT_DIR/sha256sums.txt"
+
+      - name: Upload vanilla build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: folder${{ github.run_number }}
+          path: folder${{ github.run_number }}/
+          if-no-files-found: error
+          retention-days: 30
+          overwrite: true
+
+      - name: Keep only the two newest build artifacts
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const artifacts = await github.paginate(
+              github.rest.actions.listArtifactsForRepo,
+              { owner, repo, per_page: 100 }
+            );
+            const builds = artifacts
+              .filter((artifact) => !artifact.expired && /^folder\d+$/.test(artifact.name))
+              .sort((a, b) => {
+                const runA = Number(a.name.slice("folder".length));
+                const runB = Number(b.name.slice("folder".length));
+                return runB - runA;
+              });
+
+            core.info(`Found ${builds.length} vanilla build artifacts.`);
+            core.info(`Keeping: ${builds.slice(0, 2).map((artifact) => artifact.name).join(", ") || "none"}`);
+            for (const artifact of builds.slice(2)) {
+              core.info(`Deleting old artifact ${artifact.name} (${artifact.id}).`);
+              await github.rest.actions.deleteArtifact({
+                owner,
+                repo,
+                artifact_id: artifact.id,
+              });
+            }
