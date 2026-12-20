@@ -191,7 +191,10 @@ jobs:
             grep -qx 'CONFIG_MODVERSIONS=y' "$DOTCONFIG"
           else
             grep -qx '# CONFIG_MODVERSIONS is not set' "$DOTCONFIG"
-            grep -qx '# CONFIG_GENDWARFKSYMS is not set' "$DOTCONFIG"
+            if grep -qx 'CONFIG_GENDWARFKSYMS=y' "$DOTCONFIG"; then
+              echo "::error::GENDWARFKSYMS is enabled while MODVERSIONS is disabled"
+              exit 1
+            fi
           fi
           echo "Verified CONFIG_MODVERSIONS=$MODVERSIONS in $DOTCONFIG"
 
