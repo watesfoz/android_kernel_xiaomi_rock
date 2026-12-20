@@ -326,10 +326,67 @@ jobs:
             | sort -z \
             | xargs -0 sha256sum > sha256sums.txt
 
-      - name: Upload vanilla build artifact
+      - name: Upload dist archive
         uses: actions/upload-artifact@v4
         with:
-          name: rock-vanilla
-          path: out/
+          name: rock-vanilla-dist.tar.gz
+          path: out/rock-vanilla-dist.tar.gz
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload modules archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: modules_staging_dir.tar.gz
+          path: out/modules_staging_dir.tar.gz
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload Image
+        uses: actions/upload-artifact@v4
+        with:
+          name: Image
+          path: out/Image
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload Image.gz
+        uses: actions/upload-artifact@v4
+        with:
+          name: Image.gz
+          path: out/Image.gz
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload rock.dtb
+        uses: actions/upload-artifact@v4
+        with:
+          name: rock.dtb
+          path: out/rock.dtb
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload mt6789.dtb
+        uses: actions/upload-artifact@v4
+        with:
+          name: mt6789.dtb
+          path: out/mt6789.dtb
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload AnyKernel3 ZIP
+        if: inputs.package_anykernel
+        uses: actions/upload-artifact@v4
+        with:
+          name: Rock-Vanilla-AK3.zip
+          path: out/Rock-Vanilla-AK3.zip
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload checksums
+        uses: actions/upload-artifact@v4
+        with:
+          name: sha256sums.txt
+          path: out/sha256sums.txt
           if-no-files-found: error
           retention-days: 30
