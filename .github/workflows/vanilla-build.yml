@@ -2,6 +2,17 @@ name: Rock Kernel Vanilla Build
 
 on:
   workflow_dispatch:
+    inputs:
+      package_anykernel:
+        description: "Package Image.gz as a flashable AnyKernel3 ZIP"
+        type: boolean
+        required: true
+        default: false
+      modversions:
+        description: "Enable CONFIG_MODVERSIONS for kernel modules"
+        type: boolean
+        required: true
+        default: true
 
 permissions:
   contents: read
@@ -21,6 +32,26 @@ jobs:
         with:
           fetch-depth: 1
           persist-credentials: false
+
+      - name: Configure module versioning
+        env:
+          MODVERSIONS: ${{ inputs.modversions }}
+        run: |
+          set -euxo pipefail
+          FRAGMENT=arch/arm64/configs/rock_612.fragment
+          sed -i \
+            -e '/^CONFIG_MODVERSIONS=/d' \
+            -e '/^# CONFIG_MODVERSIONS is not set$/d' \
+            -e '/^CONFIG_GENDWARFKSYMS=/d' \
+            -e '/^# CONFIG_GENDWARFKSYMS is not set$/d' \
+            "$FRAGMENT"
+          if [[ "$MODVERSIONS" == "true" ]]; then
+            printf 'CONFIG_MODVERSIONS=y\n' >> "$FRAGMENT"
+          else
+            printf '# CONFIG_MODVERSIONS is not set\n' >> "$FRAGMENT"
+            printf '# CONFIG_GENDWARFKSYMS is not set\n' >> "$FRAGMENT"
+          fi
+          tail -n 5 "$FRAGMENT"
 
       - name: Prepare runner
         run: |
@@ -149,6 +180,21 @@ jobs:
             --allow_undeclared_modules \
             //common:rock_dist
 
+      - name: Verify module versioning config
+        env:
+          MODVERSIONS: ${{ inputs.modversions }}
+        run: |
+          set -euxo pipefail
+          DOTCONFIG="$(find "$KLEAF_WS/bazel-bin/common" -name .config -type f -print -quit)"
+          test -n "$DOTCONFIG"
+          if [[ "$MODVERSIONS" == "true" ]]; then
+            grep -qx 'CONFIG_MODVERSIONS=y' "$DOTCONFIG"
+          else
+            grep -qx '# CONFIG_MODVERSIONS is not set' "$DOTCONFIG"
+            grep -qx '# CONFIG_GENDWARFKSYMS is not set' "$DOTCONFIG"
+          fi
+          echo "Verified CONFIG_MODVERSIONS=$MODVERSIONS in $DOTCONFIG"
+
       - name: Remove build swap
         if: always()
         run: |
@@ -194,16 +240,88 @@ jobs:
           cp "$DIST_DIR/Image.gz" "$OUTPUT_DIR/Image.gz"
           cp "$DIST_DIR/rock.dtb" "$OUTPUT_DIR/rock.dtb"
           cp "$DIST_DIR/mt6789.dtb" "$OUTPUT_DIR/mt6789.dtb"
-          (
-            cd "$OUTPUT_DIR"
-            sha256sum \
-              rock-vanilla-dist.tar.gz \
-              modules_staging_dir.tar.gz \
-              Image \
-              Image.gz \
-              rock.dtb \
-              mt6789.dtb > sha256sums.txt
+
+      - name: Package AnyKernel3 ZIP
+        if: inputs.package_anykernel
+        run: |
+          set -euxo pipefail
+          DIST_DIR="$KLEAF_WS/out/rock/dist"
+          AK3_DIR="$RUNNER_TEMP/AnyKernel3"
+          ZIP_PATH="$GITHUB_WORKSPACE/out/Rock-Vanilla-AK3.zip"
+
+          git clone --depth=1 --branch rock \
+            https://github.com/Asmodeus7999/AnyKernel3.git "$AK3_DIR"
+          rm -rf "$AK3_DIR/.git" "$AK3_DIR/.github" "$AK3_DIR/README.md" \
+            "$AK3_DIR/LICENSE" "$AK3_DIR/modules" "$AK3_DIR/patch" "$AK3_DIR/ramdisk"
+
+          python3 - "$DIST_DIR/Image.gz" \
+            "$GITHUB_WORKSPACE/scripts/ci/anykernel.sh" \
+            "$AK3_DIR/anykernel.sh" <<'PY'
+          import gzip
+          import re
+          import sys
+          from pathlib import Path
+
+          image_path, template_path, output_path = map(Path, sys.argv[1:])
+          with gzip.open(image_path, "rb") as image:
+              image_data = image.read()
+          match = re.search(rb"Linux version ([^\s\x00]+)", image_data)
+          if not match:
+              raise SystemExit("Could not detect kernel release from Image.gz")
+
+          kernel_version = match.group(1).decode("ascii")
+          template = template_path.read_text(encoding="utf-8")
+          if template.count("__KERNEL_STRING__") != 1 or template.count("__FEATURES_LINE__") != 1:
+              raise SystemExit("AnyKernel template placeholders are missing or duplicated")
+
+          output = template.replace(
+              "__KERNEL_STRING__", f"Rock Vanilla {kernel_version}"
+          ).replace(
+              "__FEATURES_LINE__", f"Linux {kernel_version} | Vanilla (Kleaf)"
           )
+          output_path.write_text(output, encoding="utf-8")
+          print(f"Packaging AnyKernel3 for kernel {kernel_version}")
+          PY
+
+          cp "$DIST_DIR/Image.gz" "$AK3_DIR/Image.gz"
+          (cd "$AK3_DIR" && zip -qr9 "$ZIP_PATH" . -x '*.zip')
+
+          python3 - "$ZIP_PATH" "$DIST_DIR/Image.gz" <<'PY'
+          import hashlib
+          import sys
+          import zipfile
+
+          zip_path, image_path = sys.argv[1:]
+          with zipfile.ZipFile(zip_path) as archive, open(image_path, "rb") as image:
+              bad = archive.testzip()
+              if bad:
+                  raise SystemExit(f"Corrupt AnyKernel ZIP entry: {bad}")
+              names = set(archive.namelist())
+              required = {
+                  "anykernel.sh",
+                  "Image.gz",
+                  "tools/ak3-core.sh",
+                  "META-INF/com/google/android/update-binary",
+              }
+              missing = required - names
+              if missing:
+                  raise SystemExit(f"Missing AnyKernel files: {sorted(missing)}")
+              packaged_image = archive.read("Image.gz")
+              if hashlib.sha256(packaged_image).digest() != hashlib.sha256(image.read()).digest():
+                  raise SystemExit("AnyKernel ZIP Image.gz differs from the kernel build output")
+              script = archive.read("anykernel.sh").decode("utf-8")
+              if "__KERNEL_STRING__" in script or "__FEATURES_LINE__" in script:
+                  raise SystemExit("Unexpanded AnyKernel template placeholders remain")
+              print(f"Verified AnyKernel ZIP with {len(names)} files")
+          PY
+
+      - name: Generate artifact checksums
+        run: |
+          set -euxo pipefail
+          cd "$GITHUB_WORKSPACE/out"
+          find . -type f ! -name sha256sums.txt -print0 \
+            | sort -z \
+            | xargs -0 sha256sum > sha256sums.txt
 
       - name: Upload vanilla build artifact
         uses: actions/upload-artifact@v4
