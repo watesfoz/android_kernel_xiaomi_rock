@@ -761,9 +761,7 @@ int disp_ccorr_set_color_matrix(struct mtk_ddp_comp *comp,
 		DDPPR_ERR("%s: cmdq can not be NULL\n", __func__);
 		return -EFAULT;
 	}
-	if (identity_matrix && (disp_ccorr_number == 1) &&
-			(!g_prim_ccorr_force_linear) && (disp_ccorr_linear & 0x01))
-		return ret;
+	/* identity_matrix is computed below; do not early-return here */
 
 	if (g_disp_ccorr_coef[id] == NULL) {
 		ccorr = kmalloc(sizeof(struct DRM_DISP_CCORR_COEF_T), GFP_KERNEL);
@@ -849,9 +847,14 @@ int disp_ccorr_set_color_matrix(struct mtk_ddp_comp *comp,
 		need_offset = false;
 */
 
-	g_disp_ccorr_coef[id]->offset[0] = (matrix[12] << 1) << ccorr_offset_mask;
-	g_disp_ccorr_coef[id]->offset[1] = (matrix[13] << 1) << ccorr_offset_mask;
-	g_disp_ccorr_coef[id]->offset[2] = (matrix[14] << 1) << ccorr_offset_mask;
+	/* AOSP display-engine matrices carry a small contrast-pivot offset
+	 * (matrix[12..14]). Encoding it with the shift/mask below turns
+	 * small negatives into a huge positive register value (white
+	 * screen). Zero the offsets; the 3x3 gains are unaffected.
+	 */
+	g_disp_ccorr_coef[id]->offset[0] = 0;
+	g_disp_ccorr_coef[id]->offset[1] = 0;
+	g_disp_ccorr_coef[id]->offset[2] = 0;
 
 	//if only ccorr0 hw exist and aosp forece linear or
 	//pq force nonlinear,id should be 0, g_disp_ccorr_coef
@@ -1163,6 +1166,13 @@ static void mtk_ccorr_start(struct mtk_ddp_comp *comp, struct cmdq_pkt *handle)
 		}
 
 	} else if (!(disp_ccorr_linear & 0x01)) {
+		disp_aosp_ccorr = true;
+		g_disp_ccorr_without_gamma = g_disp_ccorr_temp_linear;
+	} else if (disp_ccorr_number == 1) {
+		/* Single linear ccorr (e.g. MT6789): keep the AOSP color
+		 * matrix written by disp_ccorr_set_color_matrix() instead of
+		 * dropping it and programming PQ coefficients only.
+		 */
 		disp_aosp_ccorr = true;
 		g_disp_ccorr_without_gamma = g_disp_ccorr_temp_linear;
 	}

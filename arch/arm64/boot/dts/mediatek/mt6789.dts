@@ -5199,6 +5199,7 @@
 			ccorr_bit = <13>;
 			ccorr_num_per_pipe = <1>;
 			ccorr_linear_per_pipe = <0x1>;
+			ccorr_prim_force_linear = <1>;
 		};
 
 		disp_aal0: disp_aal0@1400c000 {
